@@ -1,71 +1,124 @@
+
 import os
 import sys
 import tempfile
-import subprocess
+from pathlib import Path
+
+import gdown
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-def main():
-    approved = os.getenv("APPROVED", "").lower() == "true"
-    if not approved:
-        raise SystemExit("Upload stopped: APPROVED must be true.")
 
-    drive_file_id = os.getenv("DRIVE_FILE_ID", "").strip()
-    title = os.getenv("VIDEO_TITLE", "My approved video").strip()
-    description = os.getenv("VIDEO_DESCRIPTION", "").strip()
-    tags = [x.strip() for x in os.getenv("VIDEO_TAGS", "").split(",") if x.strip()]
+def required_env(name):
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise SystemExit(f"Missing required setting: {name}")
+    return value
+
+
+def main():
+    # 1. Mandatory manual approval
+    approved = os.getenv("APPROVED", "").strip().lower()
+
+    if approved != "true":
+        raise SystemExit("Upload stopped: approval is required.")
+
+    # 2. Never allow public uploads in this testing version
     privacy = os.getenv("PRIVACY_STATUS", "private").strip().lower()
 
-    if not drive_file_id:
-        raise SystemExit("Missing DRIVE_FILE_ID.")
-    if privacy not in {"private", "unlisted", "public"}:
-        raise SystemExit("PRIVACY_STATUS must be private, unlisted, or public.")
+    if privacy != "private":
+        raise SystemExit("Upload stopped: only PRIVATE uploads are allowed.")
 
-    # Download only the Drive file explicitly supplied for this approved run.
-    with tempfile.TemporaryDirectory() as tmp:
-        video_path = os.path.join(tmp, "approved_video.mp4")
-        subprocess.run(
-            [sys.executable, "-m", "gdown", "--id", drive_file_id, "-O", video_path],
-            check=True
+    # 3. Read configuration
+    drive_file_id = required_env("DRIVE_FILE_ID")
+    title = os.getenv("VIDEO_TITLE", "My approved video").strip()
+    description = os.getenv("VIDEO_DESCRIPTION", "").strip()
+
+    tags = [
+        tag.strip()
+        for tag in os.getenv("VIDEO_TAGS", "").split(",")
+        if tag.strip()
+    ]
+
+    client_id = required_env("YOUTUBE_CLIENT_ID")
+    client_secret = required_env("YOUTUBE_CLIENT_SECRET")
+    refresh_token = required_env("YOUTUBE_REFRESH_TOKEN")
+
+    # 4. Download approved video from Google Drive
+    with tempfile.TemporaryDirectory() as temp_dir:
+        video_path = Path(temp_dir) / "approved_video.mp4"
+
+        downloaded = gdown.download(
+            id=drive_file_id,
+            output=str(video_path),
+            quiet=False
         )
 
-        if not os.path.isfile(video_path) or os.path.getsize(video_path) == 0:
-            raise SystemExit("Video download failed or file is empty.")
+        if not downloaded or not video_path.is_file():
+            raise SystemExit("Google Drive video download failed.")
 
-        creds = Credentials(
+        if video_path.stat().st_size == 0:
+            raise SystemExit("Downloaded video is empty.")
+
+        # 5. Connect to YouTube using OAuth
+        credentials = Credentials(
             token=None,
-            refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+            refresh_token=refresh_token,
             token_uri="https://oauth2.googleapis.com/token",
-            client_id=os.environ["YOUTUBE_CLIENT_ID"],
-            client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
-            scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=[
+                "https://www.googleapis.com/auth/youtube.upload"
+            ]
         )
-        youtube = build("youtube", "v3", credentials=creds)
 
+        youtube = build(
+            "youtube",
+            "v3",
+            credentials=credentials
+        )
+
+        # 6. Prepare PRIVATE upload
         body = {
             "snippet": {
                 "title": title[:100],
                 "description": description,
                 "tags": tags[:500],
-                "categoryId": "22",
+                "categoryId": "22"
             },
             "status": {
-                "privacyStatus": privacy,
-                "selfDeclaredMadeForKids": False,
-            },
+                "privacyStatus": "private"
+            }
         }
 
-        media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+        media = MediaFileUpload(
+            str(video_path),
+            mimetype="video/mp4",
+            chunksize=5 * 1024 * 1024,
+            resumable=True
+        )
+
         request = youtube.videos().insert(
             part="snippet,status",
             body=body,
-            media_body=media,
+            media_body=media
         )
+
+        # 7. Upload with progress
         response = None
+
         while response is None:
-            _, response = request.next_chunk()
-        print("Upload complete. Video ID:", response.get("id"))
+            status, response = request.next_chunk()
+
+            if status:
+                print(
+                    f"Upload progress: {int(status.progress() * 100)}%"
+                )
+
+        print("PRIVATE upload successful.")
+        print("Video ID:", response["id"])
+
 
 if __name__ == "__main__":
     main()
